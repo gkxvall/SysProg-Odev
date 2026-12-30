@@ -3,7 +3,7 @@ package koordinator
 import (
 	"context" // Context
 	"errors"  // New
-
+	"sync"
 	"vektordeposu/vektor" // Sonuc
 )
 
@@ -66,17 +66,25 @@ var (
 // Düğümlerin listesi ve onlara gRPC istemcisi kume.go'dadır:
 // kume.CanliUyeler(), kume.Uye(id), kume.Istemci(id).
 
+const shardSayisi = 120
+
 type ShardYerlesim struct {
-	kume  *Kume
-	kopya int    // R
-	veri  string // katalog.log'un klasörü
-	// TODO: katalog, shard haritası, kilitler...
+	kume     *Kume
+	kopya    int    // R
+	veri     string // katalog.log'un klasörü
+	katalog  *Katalog
+	haritaMu sync.Mutex
 }
 
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
 func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
-	// TODO
-	return nil, ErrYapilmadi
+
+	yeniKatalog, err := AcKatalog(veri) // katalogu diskten yukler yoksa olusturur
+	if err != nil {
+		return nil, err
+	}
+	return &ShardYerlesim{kume: kume, kopya: kopya, veri: veri, katalog: yeniKatalog}, nil
+
 }
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
@@ -97,4 +105,30 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 func (y *ShardYerlesim) Toplam() int {
 	// TODO
 	return 0
+}
+
+func (y *ShardYerlesim) shardDugumleriniBul(id uint64) ([]uint32, error) {
+	y.haritaMu.Lock()
+	defer y.haritaMu.Unlock()
+	shardNumarasi := uint32(id % shardSayisi)
+	dugumler, mevcut := y.katalog.ShardDugumleri(shardNumarasi)
+	if mevcut {
+		return dugumler, nil
+	}
+	canlilar := y.kume.CanliUyeler()
+	if len(canlilar) < y.kopya {
+		return nil, ErrYetersizKopya
+	}
+	sira := int(shardNumarasi) % len(canlilar)
+	dugumler = []uint32{}
+	for i := 0; i <= y.kopya-1; i++ {
+		index := (sira + i) % len(canlilar)
+		dugumler = append(dugumler, canlilar[index].ID)
+	}
+	err := y.katalog.ShardEkle(shardNumarasi, dugumler)
+	if err != nil {
+		return nil, err
+	}
+
+	return dugumler, nil
 }
