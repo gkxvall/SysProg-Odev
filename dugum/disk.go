@@ -40,6 +40,9 @@ package dugum
 // hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
 
 import (
+	"encoding/binary"
+    "os"              
+    "path/filepath"
 	"vektordeposu/vektor" // Sonuc
 )
 
@@ -65,9 +68,36 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 	return "", false, ErrYapilmadi
 }
 
+// vektorKayit, vektor.dat'taki bir kaydın bayt uzunluğudur: 8 (id) + 1536 (vektör) = 1544.
+const vektorKayit = 8 + vektor.Bayt
+
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	// TODO
-	return nil, ErrYapilmadi
+        // 1. Bütün dosya belleğe okunmaktadır → openat, read × n, close
+        veri, err := os.ReadFile(filepath.Join(d.klasor, "vektor.dat"))
+        if errors.Is(err, os.ErrNotExist) {
+                return nil, nil // henüz hiç kayıt yok
+        }
+        if err != nil {
+                return nil, err
+        }
+
+        // 2. Tamsayı bölmesi, sondaki yarım kaydı saymamaktadır.
+        adet := len(veri) / vektorKayit
+
+        // 3. Her kayıt için sorguyla iç çarpım hesaplanmaktadır.
+        sonuclar := make([]vektor.Sonuc, 0, adet)
+        for i := 0; i < adet; i++ {
+                kayit := veri[i*vektorKayit : (i+1)*vektorKayit]
+                id := binary.LittleEndian.Uint64(kayit[:8])
+                v, err := vektor.Coz(kayit[8:])
+                if err != nil {
+                        return nil, err
+                }
+                sonuclar = append(sonuclar, vektor.Sonuc{ID: id, Skor: vektor.IcCarpim(sorgu, v)})
+        }
+st
+        // 4. Skora göre sıralanıp ilk k tanesi döndürülmektedir.
+        return vektor.EnIyiK(sonuclar, k), nil
 }
 
 func (d *DiskDepo) Sayi() int {
