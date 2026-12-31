@@ -41,8 +41,9 @@ package dugum
 
 import (
 	"encoding/binary"
-    "os"              
-    "path/filepath"
+    "fmt"              
+    "os"
+	"syscall"
 	"vektordeposu/vektor" // Sonuc
 )
 
@@ -71,23 +72,21 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 // vektorKayit, vektor.dat'taki bir kaydın bayt uzunluğudur: 8 (id) + 1536 (vektör) = 1544.
 const vektorKayit = 8 + vektor.Bayt
 
+type DiskDepo struct {
+        klasor string
+        // TODO: metin.dat, id → ofset haritası, kilitler...
+
+        // Arama
+        vektF  *os.File // vektor.dat
+        harita []byte   // vektor.dat'ın mmap edilmiş hâli (boş depoda nil)
+        adet   int      // aranabilir kayıt sayısı
+}
+
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-        // 1. Bütün dosya belleğe okunmaktadır → openat, read × n, close
-        veri, err := os.ReadFile(filepath.Join(d.klasor, "vektor.dat"))
-        if errors.Is(err, os.ErrNotExist) {
-                return nil, nil // henüz hiç kayıt yok
-        }
-        if err != nil {
-                return nil, err
-        }
-
-        // 2. Tamsayı bölmesi, sondaki yarım kaydı saymamaktadır.
-        adet := len(veri) / vektorKayit
-
-        // 3. Her kayıt için sorguyla iç çarpım hesaplanmaktadır.
-        sonuclar := make([]vektor.Sonuc, 0, adet)
-        for i := 0; i < adet; i++ {
-                kayit := veri[i*vektorKayit : (i+1)*vektorKayit]
+        sonuclar := make([]vektor.Sonuc, 0, d.adet)
+        for i := 0; i < d.adet; i++ {
+                // Kopya yoktur: sayfalar ilk dokunuşta page fault ile gelmektedir.
+                kayit := d.harita[i*vektorKayit : (i+1)*vektorKayit]
                 id := binary.LittleEndian.Uint64(kayit[:8])
                 v, err := vektor.Coz(kayit[8:])
                 if err != nil {
@@ -95,8 +94,6 @@ func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
                 }
                 sonuclar = append(sonuclar, vektor.Sonuc{ID: id, Skor: vektor.IcCarpim(sorgu, v)})
         }
-st
-        // 4. Skora göre sıralanıp ilk k tanesi döndürülmektedir.
         return vektor.EnIyiK(sonuclar, k), nil
 }
 
@@ -108,4 +105,39 @@ func (d *DiskDepo) Sayi() int {
 func (d *DiskDepo) Kapat() error {
 	// TODO: munmap, close
 	return nil
+}
+
+// haritaAc, vektor.dat'ın ilk adet kaydını belleğe eşlemektedir. Açılışta,
+// kurtarma bittikten sonra çağrılmalıdır.
+func (d *DiskDepo) haritaAc(adet int) error {
+        if adet == 0 {
+                return nil // uzunluk 0 ile mmap EINVAL vermektedir; harita nil kalmaktadır
+        }
+        boy := adet * vektorKayit
+
+        // Dosya sonundan ötesine dokunmak SIGBUS ile süreci öldürür; boyut önceden denetlenmektedir.
+        st, err := d.vektF.Stat() // → fstat
+        if err != nil {
+                return err
+        }
+        if st.Size() < int64(boy) {
+                return fmt.Errorf("vektor.dat %d bayt, %d kayıt için %d bayt gerekiyor", st.Size(), adet, boy)
+        }
+
+        m, err := syscall.Mmap(int(d.vektF.Fd()), 0, boy, syscall.PROT_READ, syscall.MAP_SHARED) // → mmap
+        if err != nil {
+                return fmt.Errorf("mmap: %w", err)
+        }
+        d.harita, d.adet = m, adet
+        return nil
+}
+
+// haritaKapat, eşlemeyi kaldırmaktadır. İkinci kez çağrılması zararsızdır.
+func (d *DiskDepo) haritaKapat() error {
+        if d.harita == nil {
+                return nil
+        }
+        m := d.harita
+        d.harita, d.adet = nil, 0
+        return syscall.Munmap(m) // → munmap
 }
