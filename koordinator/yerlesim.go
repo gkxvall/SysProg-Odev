@@ -84,6 +84,11 @@ type KayitSonucu struct {
 	dugumID uint32
 	err     error
 }
+type SorguSonucu struct {
+	// dugumeSor sonucunda donen degerleri channelda tek paket halinde tasimak icin olusturuldu
+	sonuclar []vektor.Sonuc
+	err      error
+}
 
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
 func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
@@ -179,8 +184,36 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 }
 
 func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
+	canlilar := y.kume.CanliUyeler()
+	chnl := make(chan SorguSonucu, len(canlilar))
+	for _, uye := range canlilar {
+		go func() {
+			liste, err := y.dugumeSor(ctx, uye.ID, v, k)
+			chnl <- SorguSonucu{liste, err}
+		}()
+	}
+	cevapVeren := 0
+	hepsi := []vektor.Sonuc{}
+	eklenenler := map[uint64]bool{}
+	for i := 0; i < len(canlilar); i++ {
+		sonuc := <-chnl
+		if sonuc.err != nil {
+			continue
+		}
+		cevapVeren++
+		for _, s := range sonuc.sonuclar {
+			if eklenenler[s.ID] {
+				continue
+			}
+			if !y.katalog.VarMi(s.ID) {
+				continue
+			}
+			hepsi = append(hepsi, s)
+			eklenenler[s.ID] = true
+		}
+	}
+	return vektor.EnIyiK(hepsi, k), cevapVeren, len(canlilar), nil
 
-	return nil, 0, 0, ErrYapilmadi
 }
 
 func (y *ShardYerlesim) Toplam() int {
