@@ -80,7 +80,7 @@ type ShardYerlesim struct {
 }
 
 type KayitSonucu struct {
-	// dugumlere senkron kayit sirasinda hata dondugunde hangi dugumden geldigini anlamak icin olusturuldu
+	// dugumlere paralel kayit sirasinda hata dondugunde hangi dugumden geldigini anlamak icin olusturuldu
 	dugumID uint32
 	err     error
 }
@@ -152,8 +152,30 @@ func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []b
 }
 
 func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	// TODO
-	return "", ErrYapilmadi
+	dugumler, VarMi := y.katalog.Kopyalar(id)
+	if !VarMi {
+		return "", ErrBulunamadi
+	}
+	siraliDugumler := []uint32{}
+	for _, uye := range y.kume.CanliUyeler() {
+		if slices.Contains(dugumler, uye.ID) {
+			siraliDugumler = append(siraliDugumler, uye.ID)
+		}
+	}
+	for _, dugum := range dugumler {
+		if !slices.Contains(siraliDugumler, dugum) {
+			siraliDugumler = append(siraliDugumler, dugum)
+		}
+	}
+
+	for _, dugumID := range siraliDugumler {
+		metin, err := y.dugumdenGetir(ctx, dugumID, id)
+		if err != nil {
+			continue
+		}
+		return metin, nil
+	}
+	return "", ErrErisilemez
 }
 
 func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
@@ -203,4 +225,21 @@ func (y *ShardYerlesim) dugumeKaydet(ctx context.Context, dugumID uint32, id uin
 		return err
 	}
 	return nil
+}
+
+func (y *ShardYerlesim) dugumdenGetir(ctx context.Context, dugumID uint32, id uint64) (string, error) {
+	c, err := y.kume.Istemci(dugumID)
+	if err != nil {
+		return "", err
+	}
+	ctx, iptal := context.WithTimeout(ctx, time.Second)
+	defer iptal()
+	cevap, err := c.Getir(ctx, &kumepb.GetirIstek{Id: id})
+	if err != nil {
+		return "", err
+	}
+	if !cevap.Bulundu {
+		return "", ErrBulunamadi
+	}
+	return cevap.Metin, nil
 }
