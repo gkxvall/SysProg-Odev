@@ -179,7 +179,7 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 }
 
 func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
-	// TODO
+
 	return nil, 0, 0, ErrYapilmadi
 }
 
@@ -213,6 +213,7 @@ func (y *ShardYerlesim) shardDugumleriniBul(id uint64) ([]uint32, error) {
 	return dugumler, nil
 }
 
+// Kaydi tek bir dugume yazar
 func (y *ShardYerlesim) dugumeKaydet(ctx context.Context, dugumID uint32, id uint64, metin string, v []byte) error {
 	c, err := y.kume.Istemci(dugumID)
 	if err != nil {
@@ -227,6 +228,7 @@ func (y *ShardYerlesim) dugumeKaydet(ctx context.Context, dugumID uint32, id uin
 	return nil
 }
 
+// defer kullanmak icin dongu sorunu yasamadan getirmeyi ayiran bir func.  Kaydi tek bir dugumden okur.
 func (y *ShardYerlesim) dugumdenGetir(ctx context.Context, dugumID uint32, id uint64) (string, error) {
 	c, err := y.kume.Istemci(dugumID)
 	if err != nil {
@@ -242,4 +244,25 @@ func (y *ShardYerlesim) dugumdenGetir(ctx context.Context, dugumID uint32, id ui
 		return "", ErrBulunamadi
 	}
 	return cevap.Metin, nil
+}
+
+// Tek bir dugum den en iyi K sonucu dondurur en fazla 2 sn bekler.
+func (y *ShardYerlesim) dugumeSor(ctx context.Context, dugumID uint32, v []byte, k int) ([]vektor.Sonuc, error) {
+
+	c, err := y.kume.Istemci(dugumID)
+	if err != nil {
+		return nil, err
+	}
+	ctx, iptal := context.WithTimeout(ctx, 2*time.Second)
+	defer iptal()
+	cevap, errAra := c.Ara(ctx, &kumepb.AraIstek{Vektor: v, K: uint32(k)})
+	if errAra != nil {
+		return nil, errAra
+	}
+	sonuclar := []vektor.Sonuc{}
+	for _, s := range cevap.Sonuclar {
+		sonuclar = append(sonuclar, vektor.Sonuc{ID: s.Id, Skor: s.Skor, Metin: s.Metin})
+	}
+
+	return sonuclar, nil
 }
