@@ -46,8 +46,9 @@ import (
 	"os"              // File
 	"sync"            // RWMutex
 	"syscall"         // Mmap, Munmap
-
-	"vektordeposu/vektor" // Bayt, Boyut, Sonuc
+	"vektordeposu/vektor"
+	"hash/crc32"
+	"path/filepath"
 )
 
 // vektorKayit, vektor.dat'taki bir kaydın bayt uzunluğudur: 8 (id) + 1536 (vektör) = 1544.
@@ -70,8 +71,13 @@ const enAzKapasite = 1024
 // Arama bölümü de kayıt bölümünden yalnızca Getir'i çağırmaktadır.
 type DiskDepo struct {
 	klasor string
-	// TODO (kayıt): metin.dat, id → ofset haritası ve bunların kilitleri.
-
+	yazMu sync.Mutex
+	hata error
+	metinF *os.File
+	metinUz int64
+	vektUz int64
+	ofsetMu sync.RWMutex
+	ofset map[uint64]int64
 	// vektF, vektor.dat'tır. AcDiskDepo açmalıdır; mmap için okuma izni gereklidir (O_RDWR).
 	vektF *os.File
 
@@ -97,8 +103,133 @@ type DiskDepo struct {
 // Aramayla bağlantısı: kurtarma bitip vektor.dat'ta yalnızca tam ve geçerli
 // kayıtlar kaldıktan sonra d.haritaAc(kayıtSayısı) çağrılmalıdır.
 func AcDiskDepo(klasor string) (*DiskDepo, error) {
-	// TODO
-	return nil, ErrYapilmadi
+	if err := os.MkdirAll(klasor,0o755); err!=nil{
+		return nil , err
+	}
+	bayraklar:=os.O_RDWR | os.O_CREATE | os.O_APPEND
+	metinF, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), bayraklar, 0o644)
+	if err!=nil{
+		return nil , err
+	}
+	vektF, err := os.OpenFile(filepath.Join(klasor, "vektor.dat"), bayraklar, 0o644)
+	if err!=nil{
+		metinF.Close()
+		return nil , err
+	}
+	d:=&DiskDepo{klasor:klasor , metinF:metinF , vektF:vektF , ofset:make(map[uint64]int64)}
+	adet , err :=d.kurtar()
+	if err==nil{
+		err=klasorSync(klasor)
+	}
+	if err ==nil{
+		err=d.haritaAc(adet)
+	}
+	if err!=nil{
+		metinF.Close()
+		vektF.Close()
+		return nil , fmt.Errorf("dis deposu açılamadı:%w",err)
+	}
+	return d , nil
+}
+
+func (d*DiskDepo) kurtar()(int,error){
+	metinStat , err := d.metinF.Stat()
+	if err!=nil{
+		return 0 , err
+	}
+	vektStat , err := d.vektF.Stat()
+	if err !=nil{
+		return 0 , err
+	}
+	metinBoyut := metinStat.Size()
+	vektBoyut:=vektStat.Size()
+	var konum int64=0
+	baslik:=make([]byte,16)
+	type metinKaydi struct{
+		id uint64
+		ofset int64
+	}
+	var metinler []metinKaydi
+
+	for metinBoyut-konum>=16{
+		_,err:=d.metinF.ReadAt(baslik,konum)
+		if err!=nil{
+			return 0,err
+		}
+		id:=binary.LittleEndian.Uint64(baslik[0:8])
+		uzunluk:=int64(binary.LittleEndian.Uint32(baslik[8:12]))
+		beklenenCRC:=binary.LittleEndian.Uint32(baslik[12:16])
+		if uzunluk<=0 || uzunluk>4096{
+			break
+		}
+		if uzunluk>metinBoyut-konum-16{
+			break
+		}
+		metin:=make([]byte,int(uzunluk))
+		_,err = d.metinF.ReadAt(metin,konum+16)
+		if err != nil{
+			return 0 ,err
+			}
+		if crc32.ChecksumIEEE(metin)!=beklenenCRC{
+			break
+			}
+		metinler=append(metinler,metinKaydi{
+			id: id,
+			ofset: konum,
+			})
+		konum+=16+uzunluk
+		}
+	vektAdet:=vektBoyut / int64(vektorKayit)
+	adet:=0
+	idBayt:=make([]byte,8)
+	for i:=0;i<len(metinler) && int64(i)<vektAdet;i++{
+		vektKonum:=int64(i)* int64(vektorKayit)
+		_,err:=d.vektF.ReadAt(idBayt,vektKonum)
+		if err!=nil{
+			return 0,err
+		}
+		vektID:=binary.LittleEndian.Uint64(idBayt)
+		if vektID !=metinler[i].id{
+			break
+		}
+		if _,varMi:=d.ofset[vektID];varMi{
+			break
+		}
+		d.ofset[vektID]=metinler[i].ofset
+		adet++
+	}
+	yeniMetinUz:=konum
+	if  adet < len(metinler){
+		yeniMetinUz=metinler[adet].ofset
+	}
+	yeniVektUz:=int64(adet)*int64(vektorKayit)
+	if yeniVektUz != vektBoyut{
+		if err:=d.vektF.Truncate(yeniVektUz); err != nil{
+			return 0 ,err
+		}
+	}
+	if yeniMetinUz != metinBoyut{
+		if err := d.metinF.Truncate(yeniMetinUz); err != nil{
+			return 0 ,err
+		}
+	}
+	if err:= d.metinF.Sync(); err != nil{
+		return 0 , err
+	}
+	if err:=d.vektF.Sync(); err!=nil{
+		return 0 ,err
+	}
+	d.metinUz = yeniMetinUz
+	d.vektUz = yeniVektUz
+	return adet , nil
+}
+func klasorSync(klasor string) error{
+	fd,err := os.Open(klasor)
+	if err != nil{
+		return err
+	}
+	defer fd.Close()
+	return fd.Sync()
 }
 
 // Kaydet, kaydı iki dosyaya da fsync ile yazmaktadır.
@@ -113,30 +244,133 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 //
 // 4 ile 5 yer değiştirirse Ara, metni henüz bulunamayan bir id döndürebilir.
 func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
-	// TODO
-	return ErrYapilmadi
+	d.yazMu.Lock()
+	defer d.yazMu.Unlock()
+	d.ofsetMu.RLock()
+	_,varMi:=d.ofset[id]
+	d.ofsetMu.RUnlock()
+	if varMi{
+		return nil
+	}
+	if d.hata !=nil{
+		return d.hata
+	}
+	if len(metin)==0 || len(metin)>4096{
+		return fmt.Errorf("geçersiz metin uzunluğu: %d",len(metin))
+	}
+	if len(v)!=vektor.Bayt{
+		return vektor.ErrBoyut
+	}
+	if err :=d.yerAc(); err !=nil{
+		return err
+	}
+	metinBayt:=[]byte(metin)
+	metinKayit:=make([]byte,16+len(metinBayt))
+	binary.LittleEndian.PutUint64(metinKayit[0:8],id)
+	binary.LittleEndian.PutUint32(metinKayit[8:12],uint32(len(metinBayt)))
+	binary.LittleEndian.PutUint32(metinKayit[12:16],crc32.ChecksumIEEE(metinBayt))
+	copy(metinKayit[16:],metinBayt)
+	vektKayit:=make([]byte,vektorKayit)
+	binary.LittleEndian.PutUint64(vektKayit[0:8],id) 
+	copy(vektKayit[8:],v)
+	if _, err := d.metinF.Write(metinKayit); err != nil {
+    d.hata = fmt.Errorf("metin yazma hatası: %w", err)
+    return d.hata
+	}
+	if err := d.metinF.Sync(); err != nil {
+    d.hata = fmt.Errorf("metin sync hatası: %w", err)
+    return d.hata
+	}
+	if _, err := d.vektF.Write(vektKayit); err != nil {
+    d.hata = fmt.Errorf("vektör yazma hatası: %w", err)
+    return d.hata
+	}
+
+	if err := d.vektF.Sync(); err != nil {
+    d.hata = fmt.Errorf("vektör sync hatası: %w", err)
+    return d.hata
+	}
+	metinOfseti := d.metinUz
+
+	d.metinUz += int64(len(metinKayit))
+	d.vektUz += int64(len(vektKayit))
+
+	d.ofsetMu.Lock()
+	d.ofset[id] = metinOfseti
+	d.ofsetMu.Unlock()
+
+	d.yayinla()
+
+	return nil
 }
 
 // Getir, id'nin metnini döndürmektedir. Ara, bulduğu her kayıt için bunu çağırmaktadır.
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
-	// TODO: id → ofset haritasından metin.dat'taki yeri bulunuz (pread kullanılabilir).
-	return "", false, ErrYapilmadi
+    d.ofsetMu.RLock()
+    konum, varMi := d.ofset[id]
+    d.ofsetMu.RUnlock()
+
+    if !varMi {
+        return "", false, nil
+    }
+
+    baslik := make([]byte, 16)
+
+    _, err := d.metinF.ReadAt(baslik, konum)
+    if err != nil {
+        return "", false, err
+    }
+
+    kayitID := binary.LittleEndian.Uint64(baslik[0:8])
+    uzunluk := binary.LittleEndian.Uint32(baslik[8:12])
+    beklenenCRC := binary.LittleEndian.Uint32(baslik[12:16])
+
+    if kayitID != id || uzunluk == 0 || uzunluk > 4096 {
+        return "", false, fmt.Errorf("geçersiz metin kaydı: %d", id)
+    }
+
+    metin := make([]byte, int(uzunluk))
+
+    _, err = d.metinF.ReadAt(metin, konum+16)
+    if err != nil {
+        return "", false, err
+    }
+
+    if crc32.ChecksumIEEE(metin) != beklenenCRC {
+        return "", false, fmt.Errorf("CRC hatası: %d", id)
+    }
+
+    return string(metin), true, nil
 }
 
 // Sayi, depodaki kayıt sayısıdır. Her kalp atışında çağrıldığı için uzun süre
 // kilit beklememelidir (ör. fsync sırasında tutulan bir kilidi).
 func (d *DiskDepo) Sayi() int {
-	// TODO
-	return 0
+	d.haritaMu.RLock()
+    defer d.haritaMu.RUnlock()
+    return d.adet
 }
 
 // Kapat, depoyu kapatmaktadır.
 //
 // Aramayla bağlantısı: dosyalar kapatılmadan önce d.haritaKapat() çağrılmalıdır.
 func (d *DiskDepo) Kapat() error {
-	// TODO: haritaKapat, close
-	return nil
+    d.yazMu.Lock()
+    defer d.yazMu.Unlock()
+
+    ilkHata := d.haritaKapat()
+
+    if err := d.metinF.Close(); err != nil && ilkHata == nil {
+        ilkHata = err
+    }
+
+    if err := d.vektF.Close(); err != nil && ilkHata == nil {
+        ilkHata = err
+    }
+
+    return ilkHata
 }
+
 
 // ---------------------------------------------------------------------------
 // ARAMA: vektor.dat'ın mmap ile belleğe eşlenmesi ve brute-force arama
