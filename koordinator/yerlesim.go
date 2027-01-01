@@ -5,6 +5,8 @@ import (
 	"errors"  // New
 	"slices"
 	"sync"
+	"time"
+	"vektordeposu/kumepb"
 	"vektordeposu/vektor" // Sonuc
 )
 
@@ -77,6 +79,12 @@ type ShardYerlesim struct {
 	haritaMu sync.Mutex
 }
 
+type KayitSonucu struct {
+	// dugumlere senkron kayit sirasinda hata dondugunde hangi dugumden geldigini anlamak icin olusturuldu
+	dugumID uint32
+	err     error
+}
+
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
 func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
 
@@ -89,9 +97,13 @@ func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, erro
 }
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-
+	errBaslatEkle := y.katalog.BaslatEkle(id)
+	if errBaslatEkle != nil {
+		return errBaslatEkle
+	}
 	dugumIDListesi, ok := y.shardDugumleriniBul(id)
 	if ok != nil {
+		y.katalog.BitirEkle(id, nil, false)
 		return ok
 	}
 	adayListesi := []uint32{}
@@ -101,14 +113,42 @@ func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []b
 			adayListesi = append(adayListesi, uye.ID)
 		}
 	}
+	yazanlar := []uint32{}
+	chnl := make(chan KayitSonucu, len(adayListesi))
 
-	for _, dugumID := range dugumIDListesi {
-		c, err := y.kume.Istemci(dugumID)
-		if err != nil {
+	for _, dugumID := range adayListesi[:y.kopya] {
 
+		go func() {
+			err := y.dugumeKaydet(ctx, dugumID, id, metin, v)
+			chnl <- KayitSonucu{dugumID, err}
+		}()
+	}
+
+	baslatilan := y.kopya
+	for alinan := 0; alinan < baslatilan; alinan++ {
+		sonuc := <-chnl
+		if sonuc.err != nil {
+			if baslatilan < len(adayListesi) {
+				dugumID := adayListesi[baslatilan]
+				go func() {
+					err := y.dugumeKaydet(ctx, dugumID, id, metin, v)
+					chnl <- KayitSonucu{dugumID, err}
+				}()
+				baslatilan++
+			}
+			continue
+		}
+		yazanlar = append(yazanlar, sonuc.dugumID)
+		if len(yazanlar) == y.kopya {
+			break
 		}
 	}
 
+	if len(yazanlar) == y.kopya {
+		return y.katalog.BitirEkle(id, yazanlar, true)
+	}
+	y.katalog.BitirEkle(id, nil, false)
+	return ErrYetersizKopya
 }
 
 func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
@@ -122,8 +162,7 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 }
 
 func (y *ShardYerlesim) Toplam() int {
-	// TODO
-	return 0
+	return y.katalog.Toplam()
 }
 
 func (y *ShardYerlesim) shardDugumleriniBul(id uint64) ([]uint32, error) {
@@ -150,4 +189,18 @@ func (y *ShardYerlesim) shardDugumleriniBul(id uint64) ([]uint32, error) {
 	}
 
 	return dugumler, nil
+}
+
+func (y *ShardYerlesim) dugumeKaydet(ctx context.Context, dugumID uint32, id uint64, metin string, v []byte) error {
+	c, err := y.kume.Istemci(dugumID)
+	if err != nil {
+		return err
+	}
+	ctx, iptal := context.WithTimeout(ctx, 3*time.Second)
+	defer iptal()
+	_, err = c.Kaydet(ctx, &kumepb.KaydetIstek{Id: id, Metin: metin, Vektor: v})
+	if err != nil {
+		return err
+	}
+	return nil
 }
