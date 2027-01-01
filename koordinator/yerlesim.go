@@ -3,6 +3,7 @@ package koordinator
 import (
 	"context" // Context
 	"errors"  // New
+	"slices"
 	"sync"
 	"vektordeposu/vektor" // Sonuc
 )
@@ -88,8 +89,26 @@ func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, erro
 }
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-	// TODO
-	return ErrYapilmadi
+
+	dugumIDListesi, ok := y.shardDugumleriniBul(id)
+	if ok != nil {
+		return ok
+	}
+	adayListesi := []uint32{}
+	adayListesi = append(adayListesi, dugumIDListesi...)
+	for _, uye := range y.kume.CanliUyeler() {
+		if !slices.Contains(adayListesi, uye.ID) {
+			adayListesi = append(adayListesi, uye.ID)
+		}
+	}
+
+	for _, dugumID := range dugumIDListesi {
+		c, err := y.kume.Istemci(dugumID)
+		if err != nil {
+
+		}
+	}
+
 }
 
 func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
