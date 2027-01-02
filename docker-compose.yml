@@ -34,6 +34,8 @@ services:
       context: .
       target: dugum
     init: true
+    depends_on:
+      - koordinator
     cap_add: [SYS_PTRACE]
     command: ["dugum", "-koordinator", "koordinator:7001", "-dinle", "0.0.0.0:7100",
               "-veri", "/veri/{ad}", "-depo", "${DEPO:-bellek}"]
