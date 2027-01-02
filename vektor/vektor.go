@@ -44,7 +44,7 @@ func Kodla(v []float32) []byte {
 func IcCarpim(a, b []float32) float32 {
 	var t float32
 	for i := range a {
-		t += a[i] * b[i]
+		t += float32(a[i] * b[i])
 	}
 	return t
 }

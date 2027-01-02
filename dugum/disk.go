@@ -550,7 +550,7 @@ func (d *DiskDepo) enYakin(sorgu []float32, k int) ([]vektor.Sonuc, error) {
 func skorla(sorgu []float32, b []byte) float32 {
 	var t float32
 	for i, x := range sorgu {
-		t += x * math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+		t += float32(x * math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:])))
 	}
 	return t
 }
